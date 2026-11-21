@@ -595,7 +595,7 @@ function renderServiceChips(){
       }
       lsSet(SERVICES_STORAGE, JSON.stringify([...state.enabledServices]));
       renderServiceChips();
-      if(state.result) renderResult();
+      if(state.result) renderResult(false);
     });
   });
 }
@@ -908,24 +908,24 @@ async function discogsApiCall(path){
   if(!res.ok){
     const err = new Error(data.message || data.error || `Discogs API error (${res.status})`);
     err.status = res.status;
+    // Discogs' own counters (passed through by the Worker): if a 429 comes
+    // with allowance left, the throttling isn't about our request count.
+    err.rateLimit = res.headers.get('X-Discogs-Ratelimit');
+    err.rateRemaining = res.headers.get('X-Discogs-Ratelimit-Remaining');
     throw err;
   }
   return data;
 }
 
-// Discogs rate-limits per app key, shared by everyone scanning without a
-// login -- a short wait usually clears it. Kept brief so a scan never
-// stalls for long; after that the MusicBrainz fallback takes over.
+// One quiet retry on a 429. The page never waits on Discogs anyway --
+// MusicBrainz runs alongside and its result shows first if Discogs is slow.
 async function discogsApiCallWithRetry(path){
-  const waits = [3000, 6000];
-  for(let attempt = 0; ; attempt++){
-    try{
-      return await discogsApiCall(path);
-    }catch(e){
-      if(e.status !== 429 || attempt >= waits.length) throw e;
-      setStatus(`Discogs is busy — retrying in ${waits[attempt] / 1000}s…`, '', true);
-      await sleep(waits[attempt]);
-    }
+  try{
+    return await discogsApiCall(path);
+  }catch(e){
+    if(e.status !== 429) throw e;
+    await sleep(2000);
+    return discogsApiCall(path);
   }
 }
 
@@ -954,10 +954,10 @@ async function searchDiscogs(id){
     attempts.push({ artist: id.artist, release_title: id.title });
     attempts.push({ artist: id.artist, track: id.title }); // singles: label shows a track title
   }
-  if(id.search_query) attempts.push({ q: id.search_query });
 
+  // Capped at 3 requests: Discogs' rate limit is the scarce resource here.
   let artistFallback = null;
-  for(const params of attempts){
+  for(const params of attempts.slice(0, 3)){
     const qs = new URLSearchParams({ type: 'release', per_page: '25' });
     for(const [k, v] of Object.entries(params)) if(v) qs.set(k, v);
     const results = (await discogsApiCallWithRetry(`/database/search?${qs.toString()}`)).results || [];
@@ -1162,35 +1162,86 @@ async function identify(){
   }
 }
 
-async function lookupAndRender(id, thumb){
-  let match = null;
-  const errors = [];
-  setStatus(`Found <b>${escapeHtml(id.artist)} — ${escapeHtml(id.title)}</b>. Looking it up on Discogs…`, '', true);
-  try{ match = await lookupDiscogs(id); }catch(e){
-    errors.push(e.status === 404 && !getDiscogsSession()
-      ? 'Discogs search needs the updated Worker deployed, or connect Discogs below'
-      : `Discogs: ${e.message}`);
+function discogsErrorText(e){
+  if(e.status === 404 && !getDiscogsSession()) return 'Discogs search needs the updated Worker deployed';
+  if(e.status === 429){
+    return e.rateRemaining != null && e.rateLimit != null
+      ? `Discogs was busy (${e.rateRemaining}/${e.rateLimit} requests left)`
+      : 'Discogs was busy';
   }
-  if(!match){
-    setStatus(`Found <b>${escapeHtml(id.artist)} — ${escapeHtml(id.title)}</b>. Looking it up on MusicBrainz…`, '', true);
-    try{ match = await lookupMusicBrainz(id); }catch(e){ errors.push(`MusicBrainz: ${e.message}`); }
-    if(match && match.discogsReleaseId){
-      setStatus(`Matched on MusicBrainz. Pulling the full tracklist from Discogs…`, '', true);
+  return `Discogs: ${e.message}`;
+}
+
+// Discogs wins on tracklist/videos; MusicBrainz keeps its direct streaming
+// links and cover art when both found the same record.
+function mergeMatches(dc, mb){
+  if(!mb) return dc;
+  const same = normalize(dc.title) === normalize(mb.title);
+  return { ...dc,
+    cover: dc.cover || (same ? mb.cover : ''),
+    directLinks: same ? mb.directLinks : dc.directLinks,
+    tracks: dc.tracks.length ? dc.tracks : (same ? mb.tracks : dc.tracks) };
+}
+
+// Bumped on every lookup, so a slow Discogs answer from an earlier scan
+// can't overwrite a newer result.
+let lookupSeq = 0;
+
+// MusicBrainz and Discogs run in parallel. Whichever answers first is shown
+// straight away; if Discogs lands later it upgrades the result in place.
+// The page never sits waiting on a rate-limited Discogs.
+async function lookupAndRender(id, thumb){
+  const seq = ++lookupSeq;
+  const current = () => seq === lookupSeq;
+  const errors = [];
+  let discogsBusy = false;
+  let shown = false;
+  const show = match => {
+    state.result = buildResult(id, match, thumb);
+    renderResult(!shown);
+    shown = true;
+  };
+  setStatus(`Found <b>${escapeHtml(id.artist)} — ${escapeHtml(id.title)}</b>. Looking it up…`, '', true);
+
+  const dcPromise = lookupDiscogs(id).catch(e => {
+    if(e.status === 429) discogsBusy = true;
+    errors.push(discogsErrorText(e));
+    return null;
+  });
+  const mbPromise = lookupMusicBrainz(id).catch(e => { errors.push(`MusicBrainz: ${e.message}`); return null; });
+
+  const first = await Promise.race([dcPromise.then(dc => ({ dc })), mbPromise.then(mb => ({ mb }))]);
+  if(!current()) return;
+
+  let dc = first.dc || null;
+  let mb = null;
+  if(!dc){
+    mb = 'mb' in first ? first.mb : await mbPromise;
+    if(!current()) return;
+    if(mb){
+      show(mb);
+      setStatus('Matched on MusicBrainz. Checking Discogs for the full tracklist…', 'ok', true);
+    }
+    if(!('dc' in first)) dc = await dcPromise;
+    if(!current()) return;
+    // Discogs search found nothing, but MusicBrainz knows the Discogs
+    // release: one request for it is cheaper than searching. Not worth it
+    // when Discogs has just refused us.
+    if(!dc && !discogsBusy && mb && mb.discogsReleaseId){
       try{
-        const dc = parseDiscogsRelease(await fetchDiscogsRelease(match.discogsReleaseId), id, '');
-        // Discogs wins on tracklist/videos; MusicBrainz keeps its direct
-        // streaming links and cover art if Discogs has none.
-        match = { ...dc, cover: dc.cover || match.cover, directLinks: match.directLinks,
-                  tracks: dc.tracks.length ? dc.tracks : match.tracks, viaMusicBrainz: true };
-      }catch(e){ errors.push(`Discogs: ${e.message}`); }
+        dc = { ...parseDiscogsRelease(await fetchDiscogsRelease(mb.discogsReleaseId), id, ''), viaMusicBrainz: true };
+      }catch(e){ errors.push(discogsErrorText(e)); }
+      if(!current()) return;
     }
   }
-  state.result = buildResult(id, match, thumb);
-  renderResult();
+
+  const match = dc ? mergeMatches(dc, mb) : mb;
+  show(match);
   saveToHistory(state.result);
-  const tail = errors.length ? ` (${escapeHtml(errors.join('; '))})` : '';
-  setStatus(match
-    ? (match.viaMusicBrainz ? `Matched via MusicBrainz → Discogs.${tail}` : `Matched on ${match.source}.${tail}`)
+  const tail = errors.length ? ` (${escapeHtml([...new Set(errors)].join('; '))})` : '';
+  setStatus(dc
+      ? (dc.viaMusicBrainz ? `Matched via MusicBrainz → Discogs.${tail}` : `Matched on Discogs.${tail}`)
+    : mb ? `Matched on MusicBrainz.${tail}`
     : `No database match — showing what Claude read.${tail}`, match ? 'ok' : '');
 }
 
@@ -1240,7 +1291,7 @@ function iconLink(svc, href, direct, what){
   return `<a class="svc-icon${direct ? ' direct' : ''}" href="${escapeHtml(href)}" target="_blank" rel="noopener" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[svc.id]}</svg></a>`;
 }
 
-function renderResult(){
+function renderResult(scroll = true){
   const r = state.result;
   if(!r) return;
   $('panelResult').classList.remove('hidden');
@@ -1318,7 +1369,7 @@ function renderResult(){
   $('fixArtist').value = r.artist || '';
   $('fixTitle').value = r.title || '';
   $('fixCatno').value = r.catno || '';
-  $('panelResult').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if(scroll) $('panelResult').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function fixAndSearch(){

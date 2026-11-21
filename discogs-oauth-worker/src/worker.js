@@ -94,12 +94,26 @@ function parseFormBody(text) {
   return params;
 }
 
+const RATELIMIT_HEADERS = ['X-Discogs-Ratelimit', 'X-Discogs-Ratelimit-Used', 'X-Discogs-Ratelimit-Remaining'];
+
 function corsHeaders(origin) {
   return {
     'Access-Control-Allow-Origin': origin || '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type'
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Expose-Headers': RATELIMIT_HEADERS.join(', ')
   };
+}
+
+// Passes Discogs' own rate-limit counters through to the page, so a 429
+// can be told apart: our allowance used up vs. throttled for other reasons.
+function rateLimitHeaders(res) {
+  const out = {};
+  for (const h of RATELIMIT_HEADERS) {
+    const v = res.headers.get(h);
+    if (v !== null) out[h] = v;
+  }
+  return out;
 }
 
 function json(data, status, origin) {
@@ -194,7 +208,7 @@ export default {
         const data = await res.text();
         return new Response(data, {
           status: res.status,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) }
+          headers: { 'Content-Type': 'application/json', ...rateLimitHeaders(res), ...corsHeaders(origin) }
         });
       }
 
@@ -213,7 +227,7 @@ export default {
         const data = await res.text();
         return new Response(data, {
           status: res.status,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) }
+          headers: { 'Content-Type': 'application/json', ...rateLimitHeaders(res), ...corsHeaders(origin) }
         });
       }
 
