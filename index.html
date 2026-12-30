@@ -237,6 +237,14 @@ textarea:focus{outline:2px solid var(--amber);outline-offset:1px;border-color:va
 .saved-item button{padding:5px 10px;font-size:11px;}
 
 .footnote{font-size:12px;color:var(--text-faint);margin-top:26px;line-height:1.6;}
+details.settings summary{
+  cursor:pointer;font-family:'Oswald',sans-serif;font-size:13px;letter-spacing:.06em;
+  text-transform:uppercase;color:var(--text-dim);list-style:none;
+}
+details.settings summary::-webkit-details-marker{display:none;}
+details.settings summary::before{content:'+ ';color:var(--amber);}
+details.settings[open] summary::before{content:'– ';}
+details.settings .settings-body{margin-top:14px;}
 .hidden{display:none !important;}
 
 /* modals */
@@ -324,6 +332,18 @@ textarea:focus{outline:2px solid var(--amber);outline-offset:1px;border-color:va
         <button class="ghost small hidden" id="btnDiscogsRefresh">Refresh collection</button>
         <span class="hint" id="discogsStatus" style="margin:0;"></span>
       </div>
+      <details class="settings" id="discogsTokenPanel" style="margin-top:14px;">
+        <summary>Use a personal token instead</summary>
+        <div class="settings-body">
+          <div class="hint" style="margin:0 0 10px;">Connects this browser straight to Discogs, so it isn't held up when Discogs refuses the shared login. Open <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener">Discogs → Settings → Developers</a>, tap "Generate new token" and paste it here. It's saved only in this browser and sent only to Discogs. Treat it like a password: it gives access to your Discogs account.</div>
+          <label for="discogsTokenInput">Discogs personal token</label>
+          <input type="password" id="discogsTokenInput" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <div class="row-actions" style="margin-top:12px;">
+            <button class="small" id="btnSaveDiscogsToken">Save token</button>
+          </div>
+          <div class="hint" id="discogsTokenStatus"></div>
+        </div>
+      </details>
       <div class="status-line hidden" id="discogsFetchStatus"></div>
     </div>
 
@@ -511,7 +531,7 @@ textarea:focus{outline:2px solid var(--amber);outline-offset:1px;border-color:va
   </div>
 
   <div class="footnote">
-    Assumptions baked in: your Claude API key, Tidal/Discogs sessions, and collection all live only in this browser's local storage — nothing is sent anywhere except directly from your device to Anthropic's/Tidal's APIs, or through a small Cloudflare Worker for Discogs (which only signs requests with your token, holds nothing else, and is necessary because Discogs' OAuth 1.0a requires a Consumer Secret that can't safely live in browser JS). Nothing persists if you clear your browser data or switch devices. Connecting Discogs fetches your collection automatically; the manual local-script method still works too, if you'd rather not log in here. Both paths support an optional, opt-in "Look up BPM" step for tempo data (a separate button, not automatic — it's slow and often well under 50% coverage, weakest for obscure or vinyl-only pressings) — the BPM range filter only excludes releases with a known BPM outside it, and anything without a match falls back to the tempo/mood hint. Track duration isn't pulled per-release either way, so length is estimated from the avg-minutes-per-track field above. Media format chips (7"/45s, 12"/LPs, etc.) come from Discogs' own per-release format descriptors and only appear for collections fetched since this feature was added — older saved collections won't have them until re-fetched. Pushing to Tidal matches each track by artist/title search and takes the first hit, so double-check the result — obscure or rare pressings may not match anything at all. Your Discogs login doesn't expire (Discogs' OAuth tokens are valid until you manually revoke access), but your Tidal login expires after about 4 hours with no way to silently refresh it, so you'll occasionally need to reconnect there.
+    Assumptions baked in: your Claude API key, Tidal/Discogs sessions, and collection all live only in this browser's local storage — nothing is sent anywhere except directly from your device to Anthropic's/Tidal's APIs, or through a small Cloudflare Worker for Discogs (which only signs requests with your token, holds nothing else, and is necessary because Discogs' OAuth 1.0a requires a Consumer Secret that can't safely live in browser JS). If you use a Discogs personal token instead, this browser calls Discogs directly and the Worker isn't involved. Nothing persists if you clear your browser data or switch devices. Connecting Discogs fetches your collection automatically; the manual local-script method still works too, if you'd rather not log in here. Both paths support an optional, opt-in "Look up BPM" step for tempo data (a separate button, not automatic — it's slow and often well under 50% coverage, weakest for obscure or vinyl-only pressings) — the BPM range filter only excludes releases with a known BPM outside it, and anything without a match falls back to the tempo/mood hint. Track duration isn't pulled per-release either way, so length is estimated from the avg-minutes-per-track field above. Media format chips (7"/45s, 12"/LPs, etc.) come from Discogs' own per-release format descriptors and only appear for collections fetched since this feature was added — older saved collections won't have them until re-fetched. Pushing to Tidal matches each track by artist/title search and takes the first hit, so double-check the result — obscure or rare pressings may not match anything at all. Your Discogs login doesn't expire (Discogs' OAuth tokens are valid until you manually revoke access), but your Tidal login expires after about 4 hours with no way to silently refresh it, so you'll occasionally need to reconnect there.
   </div>
 
 </div>
@@ -1005,6 +1025,48 @@ async function safeJson(res){
   }
 }
 
+// A session is either { oauth_token, oauth_token_secret } from the login or
+// { personal_token } pasted by the user. With a personal token the browser
+// calls Discogs itself: Discogs seems to throttle by source address, and the
+// Worker shares its address with other Cloudflare customers. The token goes
+// in the query string (documented by Discogs) rather than an Authorization
+// header, which would make the browser send a CORS preflight first.
+async function discogsDirectFetch(token, path, method){
+  const url = `https://api.discogs.com${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+  try{
+    return await fetch(url, { method: method || 'GET' });
+  }catch(e){
+    // Offline, or a reply this page isn't allowed to read.
+    throw new Error("Couldn't reach Discogs from this browser.");
+  }
+}
+
+async function saveDiscogsToken(){
+  const token = $('discogsTokenInput').value.trim();
+  const show = (msg, cls) => { $('discogsTokenStatus').className = 'hint' + (cls ? ' ' + cls : ''); $('discogsTokenStatus').textContent = msg; };
+  if(!token){ show('Paste a token first.', 'error'); return; }
+  $('btnSaveDiscogsToken').disabled = true;
+  show('Checking with Discogs…');
+  try{
+    // Checked before saving, so a bad paste never replaces a working login.
+    const res = await discogsDirectFetch(token, '/oauth/identity');
+    if(res.status === 401) throw new Error("Discogs didn't accept that token. Check that you copied all of it.");
+    const data = await safeJson(res);
+    if(!res.ok) throw new Error(data.message || `Discogs API error (${res.status})`);
+    if(!data.username) throw new Error("Discogs didn't say whose token that is.");
+    await storage.set(DISCOGS_TOKEN_STORAGE, JSON.stringify({ personal_token: token, username: data.username }));
+    $('discogsTokenInput').value = '';
+    show('');
+  }catch(e){
+    show(e.message, 'error');
+    return;
+  }finally{
+    $('btnSaveDiscogsToken').disabled = false;
+  }
+  await renderDiscogsStatus();
+  await fetchDiscogsCollection();
+}
+
 async function connectDiscogs(){
   try{
     const res = await fetch(`${DISCOGS_WORKER_URL}/discogs/request-token`, {
@@ -1017,7 +1079,10 @@ async function connectDiscogs(){
     sessionStorage.setItem('discogs_oauth_token_secret', data.oauth_token_secret);
     window.location.href = `https://www.discogs.com/oauth/authorize?oauth_token=${encodeURIComponent(data.oauth_token)}`;
   }catch(e){
-    $('discogsStatus').textContent = `Discogs connection failed: ${e.message}`;
+    $('discogsTokenPanel').open = true;
+    $('discogsStatus').textContent = /\b429\b/.test(e.message)
+      ? 'Discogs is refusing the shared login right now. Use a personal token below, or try again later.'
+      : `Discogs connection failed: ${e.message}`;
   }
 }
 
@@ -1065,15 +1130,18 @@ async function getDiscogsSession(){
 async function discogsApiCall(path, method){
   const session = await getDiscogsSession();
   if(!session) throw new Error('Not connected to Discogs.');
-  const res = await fetch(`${DISCOGS_WORKER_URL}/discogs/proxy`, {
-    method: 'POST',
-    headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ oauth_token: session.oauth_token, oauth_token_secret: session.oauth_token_secret, path, method: method || 'GET' })
-  });
+  const res = session.personal_token
+    ? await discogsDirectFetch(session.personal_token, path, method)
+    : await fetch(`${DISCOGS_WORKER_URL}/discogs/proxy`, {
+        method: 'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ oauth_token: session.oauth_token, oauth_token_secret: session.oauth_token_secret, path, method: method || 'GET' })
+      });
   const data = await safeJson(res);
   if(!res.ok){
     const err = new Error(data.message || data.error || `Discogs API error (${res.status})`);
     err.status = res.status;
+    if(res.status === 401 && session.personal_token) err.message = 'Discogs no longer accepts your saved token. Disconnect and paste a new one.';
     throw err;
   }
   return data;
@@ -1113,6 +1181,7 @@ async function renderDiscogsStatus(){
     $('btnDiscogsConnect').classList.add('hidden');
     $('btnDiscogsDisconnect').classList.remove('hidden');
     $('btnDiscogsRefresh').classList.remove('hidden');
+    $('discogsTokenPanel').classList.toggle('hidden', !!session.personal_token);
     const username = await ensureDiscogsUsername(session);
     $('discogsStatus').className = 'hint ok';
     $('discogsStatus').textContent = username ? `✓ Connected as ${username}.` : '✓ Connected.';
@@ -1120,6 +1189,7 @@ async function renderDiscogsStatus(){
     $('btnDiscogsConnect').classList.remove('hidden');
     $('btnDiscogsDisconnect').classList.add('hidden');
     $('btnDiscogsRefresh').classList.add('hidden');
+    $('discogsTokenPanel').classList.remove('hidden');
     $('discogsStatus').className = 'hint';
     $('discogsStatus').textContent = '';
   }
@@ -1740,6 +1810,8 @@ $('btnTidalConnect').addEventListener('click', connectTidal);
 $('btnTidalDisconnect').addEventListener('click', disconnectTidal);
 $('btnDiscogsConnect').addEventListener('click', connectDiscogs);
 $('btnDiscogsDisconnect').addEventListener('click', disconnectDiscogs);
+$('btnSaveDiscogsToken').addEventListener('click', saveDiscogsToken);
+$('discogsTokenInput').addEventListener('keydown', e => { if(e.key === 'Enter') saveDiscogsToken(); });
 $('btnDiscogsRefresh').addEventListener('click', fetchDiscogsCollection);
 $('btnForget').addEventListener('click', forgetAccount);
 $('btnGenerate').addEventListener('click', generatePlaylist);
