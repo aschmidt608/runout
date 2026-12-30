@@ -382,6 +382,18 @@ details.settings .settings-body{margin-top:14px;}
       <button class="small" id="btnDiscogsConnect">Connect Discogs</button>
       <button class="ghost small hidden" id="btnDiscogsDisconnect">Disconnect</button>
     </div>
+    <details class="settings" id="discogsTokenPanel" style="margin-top:14px;">
+      <summary>Use a personal token instead</summary>
+      <div class="settings-body">
+        <div class="hint" style="margin:0 0 10px;">Connects this browser straight to Discogs, so it isn't held up when Discogs refuses the shared login. Open <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener">Discogs → Settings → Developers</a>, tap "Generate new token" and paste it here. It's saved only in this browser and sent only to Discogs. Treat it like a password: it gives access to your Discogs account.</div>
+        <label for="discogsTokenInput">Discogs personal token</label>
+        <input type="password" id="discogsTokenInput" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <div class="row-actions" style="margin-top:12px;">
+          <button class="small" id="btnSaveDiscogsToken">Save token</button>
+        </div>
+        <div class="hint" id="discogsTokenStatus"></div>
+      </div>
+    </details>
   </div>
 
   <!-- SETTINGS -->
@@ -806,6 +818,47 @@ function discogsRedirectUri(){
   return window.location.origin + window.location.pathname;
 }
 
+// A session is either { oauth_token, oauth_token_secret } from the login or
+// { personal_token } pasted by the user. With a personal token the browser
+// calls Discogs itself: Discogs seems to throttle by source address, and the
+// Worker shares its address with other Cloudflare customers. The token goes
+// in the query string (documented by Discogs) rather than an Authorization
+// header, which would make the browser send a CORS preflight first.
+async function discogsDirectFetch(token, path, method){
+  const url = `https://api.discogs.com${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+  try{
+    return await fetch(url, { method: method || 'GET' });
+  }catch(e){
+    // Offline, or a reply this page isn't allowed to read.
+    throw new Error("Couldn't reach Discogs from this browser.");
+  }
+}
+
+async function saveDiscogsToken(){
+  const token = $('discogsTokenInput').value.trim();
+  const show = (msg, cls) => { $('discogsTokenStatus').className = 'hint' + (cls ? ' ' + cls : ''); $('discogsTokenStatus').textContent = msg; };
+  if(!token){ show('Paste a token first.', 'error'); return; }
+  $('btnSaveDiscogsToken').disabled = true;
+  show('Checking with Discogs…');
+  try{
+    // Checked before saving, so a bad paste never replaces a working login.
+    const res = await discogsDirectFetch(token, '/oauth/identity');
+    if(res.status === 401) throw new Error("Discogs didn't accept that token. Check that you copied all of it.");
+    const data = await safeJson(res);
+    if(!res.ok) throw new Error(data.message || `Discogs API error (${res.status})`);
+    if(!data.username) throw new Error("Discogs didn't say whose token that is.");
+    if(!lsSet(DISCOGS_TOKEN_STORAGE, JSON.stringify({ personal_token: token, username: data.username }))) throw new Error("This browser wouldn't save the token.");
+    $('discogsTokenInput').value = '';
+    show('');
+  }catch(e){
+    show(e.message, 'error');
+    return;
+  }finally{
+    $('btnSaveDiscogsToken').disabled = false;
+  }
+  await renderDiscogsStatus();
+}
+
 async function connectDiscogs(){
   try{
     $('btnDiscogsConnect').disabled = true;
@@ -821,7 +874,10 @@ async function connectDiscogs(){
   }catch(e){
     $('btnDiscogsConnect').disabled = false;
     $('discogsStatus').className = 'hint error';
-    $('discogsStatus').textContent = `Discogs connection failed: ${e.message}`;
+    $('discogsTokenPanel').open = true;
+    $('discogsStatus').textContent = /\b429\b/.test(e.message)
+      ? 'Discogs is refusing the shared login right now. Use a personal token below, or try again later.'
+      : `Discogs connection failed: ${e.message}`;
   }
 }
 
@@ -876,6 +932,7 @@ async function renderDiscogsStatus(){
   const session = getDiscogsSession();
   $('btnDiscogsConnect').classList.toggle('hidden', !!session);
   $('btnDiscogsDisconnect').classList.toggle('hidden', !session);
+  $('discogsTokenPanel').classList.toggle('hidden', !!(session && session.personal_token));
   $('btnDiscogsConnect').disabled = false;
   if(session){
     const username = await ensureDiscogsUsername(session);
@@ -888,12 +945,14 @@ async function renderDiscogsStatus(){
   }
 }
 
-// Logged in: signed with the user's token. Otherwise: the Worker's
+// Personal token: straight to Discogs. Logged in: signed with the user's token. Otherwise: the Worker's
 // /discogs/public endpoint, signed with the app's own key -- Discogs
 // requires some authentication for search, but not a user login.
 async function discogsApiCall(path){
   const session = getDiscogsSession();
-  const res = session
+  const res = session && session.personal_token
+    ? await discogsDirectFetch(session.personal_token, path)
+    : session
     ? await fetch(`${DISCOGS_WORKER_URL}/discogs/proxy`, {
         method: 'POST',
         headers: {'Content-Type':'application/json'},
@@ -908,6 +967,7 @@ async function discogsApiCall(path){
   if(!res.ok){
     const err = new Error(data.message || data.error || `Discogs API error (${res.status})`);
     err.status = res.status;
+    if(res.status === 401 && session && session.personal_token) err.message = 'Discogs no longer accepts your saved token. Disconnect and paste a new one.';
     // Discogs' own counters (passed through by the Worker): if a 429 comes
     // with allowance left, the throttling isn't about our request count.
     err.rateLimit = res.headers.get('X-Discogs-Ratelimit');
@@ -1434,6 +1494,8 @@ async function init(){
   renderHistory();
   $('btnDiscogsConnect').addEventListener('click', connectDiscogs);
   $('btnDiscogsDisconnect').addEventListener('click', disconnectDiscogs);
+  $('btnSaveDiscogsToken').addEventListener('click', saveDiscogsToken);
+  $('discogsTokenInput').addEventListener('keydown', e => { if(e.key === 'Enter') saveDiscogsToken(); });
 
   $('btnSaveApiKey').addEventListener('click', saveApiKey);
   $('btnSaveDemoPassword').addEventListener('click', saveDemoPassword);
